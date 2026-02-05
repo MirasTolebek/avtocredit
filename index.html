@@ -1,0 +1,592 @@
+import React, { useState, useMemo } from 'react';
+import { 
+  CalendarDays, 
+  CreditCard, 
+  TrendingDown, 
+  Clock, 
+  PieChart,
+  Wallet,
+  CheckCircle2,
+  AlertCircle,
+  RotateCcw,
+  Info
+} from 'lucide-react';
+import { 
+  ComposedChart, 
+  Line, 
+  Area, 
+  XAxis, 
+  YAxis, 
+  CartesianGrid, 
+  Tooltip, 
+  ResponsiveContainer, 
+  ReferenceLine,
+  Legend
+} from 'recharts';
+
+// --- Константы (Договор ZAN23-800000-432557) ---
+const LOAN_DATA = {
+  amount: 9100193,
+  rate: 22.0, 
+  termMonths: 84,
+  startDate: new Date(2023, 6, 13), // 13.07.2023
+  monthlyPayment: 213180.61 
+};
+
+// --- Форматирование ---
+const formatKZT = (num) => {
+  if (!num && num !== 0) return '0 ₸';
+  return new Intl.NumberFormat('ru-KZ', { 
+    style: 'currency', 
+    currency: 'KZT', 
+    maximumFractionDigits: 0 
+  }).format(num);
+};
+
+const formatKZTCompact = (num) => {
+  if (num >= 1000000) return (num / 1000000).toFixed(1) + ' млн';
+  if (num >= 1000) return (num / 1000).toFixed(0) + ' тыс';
+  return num;
+};
+
+const formatDate = (date) => {
+  return new Intl.DateTimeFormat('ru-RU', { 
+    day: 'numeric', 
+    month: 'long', 
+    year: 'numeric' 
+  }).format(date);
+};
+
+const parseDateString = (dateStr) => {
+    if (!dateStr) return new Date();
+    const [year, month, day] = dateStr.split('-').map(Number);
+    return new Date(year, month - 1, day);
+};
+
+const addMonthsFixed = (startDates, monthsToAdd) => {
+  const d = new Date(startDates);
+  d.setMonth(d.getMonth() + monthsToAdd);
+  d.setDate(20); 
+  return d;
+};
+
+// --- Кастомный Тултип для Графика ---
+const CustomTooltip = ({ active, payload, label }) => {
+  if (active && payload && payload.length) {
+    const data = payload[0].payload;
+    return (
+      <div className="bg-white p-3 border border-slate-200 shadow-lg rounded-xl text-xs sm:text-sm z-50">
+        <p className="font-bold text-slate-700 mb-2 border-b border-slate-100 pb-1">
+          {formatDate(data.date)} (Мес. {data.num})
+        </p>
+        
+        {/* Сценарий с досрочкой */}
+        <div className="flex items-center gap-2 mb-1">
+            <div className="w-2 h-2 rounded-full bg-emerald-500"></div>
+            <span className="text-slate-500">Новый остаток:</span>
+            <span className="font-bold text-slate-800">{formatKZT(data.simBalance)}</span>
+        </div>
+
+        {/* Базовый сценарий */}
+        <div className="flex items-center gap-2 mb-2">
+            <div className="w-2 h-2 rounded-full bg-slate-400"></div>
+            <span className="text-slate-400">По старому графику:</span>
+            <span className="text-slate-400 decoration-slate-300">{formatKZT(data.baseBalance)}</span>
+        </div>
+
+        {/* Разница (если есть) */}
+        {data.baseBalance - data.simBalance > 1000 && (
+             <div className="mt-2 pt-2 border-t border-slate-100 text-emerald-600 font-bold">
+                Выигрыш: {formatKZT(data.baseBalance - data.simBalance)}
+             </div>
+        )}
+      </div>
+    );
+  }
+  return null;
+};
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState('dashboard'); 
+  const [extraPaymentAmount, setExtraPaymentAmount] = useState(''); 
+  const [extraPaymentDate, setExtraPaymentDate] = useState('2026-02-21');
+  const [strategy, setStrategy] = useState('term'); 
+
+  const today = new Date();
+  const currentDateContext = today.getFullYear() === 2026 ? today : new Date(2026, 1, 4);
+
+  // --- Ядро расчета ---
+  const calculateLoan = (extraPayments = []) => {
+    let balance = LOAN_DATA.amount;
+    let rateMonthly = LOAN_DATA.rate / 100 / 12;
+    let schedule = [];
+    let totalInterest = 0;
+    let currentPayment = LOAN_DATA.monthlyPayment;
+    
+    for (let i = 1; i <= LOAN_DATA.termMonths + 120; i++) {
+      if (balance <= 50) {
+          // Если кредит закрыт, добавляем записи с нулевым балансом для корректности графика
+          if (schedule.length > 0 && schedule[schedule.length-1].balance > 0) {
+             const date = addMonthsFixed(LOAN_DATA.startDate, i);
+             schedule.push({ num: i, date, balance: 0, payment: 0, interest: 0, principal: 0, isPaid: false });
+          }
+          break; 
+      }
+
+      const date = addMonthsFixed(LOAN_DATA.startDate, i);
+      let interestPart = balance * rateMonthly;
+      let principalPart = currentPayment - interestPart;
+
+      if (principalPart > balance) {
+        principalPart = balance;
+        currentPayment = interestPart + principalPart;
+      }
+
+      let extraPaid = 0;
+      extraPayments.forEach(ep => {
+        const epDate = parseDateString(ep.date);
+        if (epDate.getMonth() === date.getMonth() && epDate.getFullYear() === date.getFullYear()) {
+             extraPaid += Number(ep.amount);
+        }
+      });
+
+      if (extraPaid > 0) {
+        balance -= extraPaid;
+        if (strategy === 'payment') {
+            const monthsLeft = Math.max(1, LOAN_DATA.termMonths - i);
+            if (balance > 0) {
+               currentPayment = (balance * rateMonthly) / (1 - Math.pow(1 + rateMonthly, -monthsLeft));
+            }
+        } 
+      }
+
+      balance -= principalPart;
+      totalInterest += interestPart;
+
+      schedule.push({
+        num: i,
+        date: date,
+        payment: currentPayment + extraPaid,
+        regularPayment: currentPayment,
+        interest: interestPart,
+        principal: principalPart,
+        extra: extraPaid,
+        balance: Math.max(0, balance),
+        isPaid: date <= currentDateContext 
+      });
+    }
+    return { schedule, totalInterest };
+  };
+
+  const baseScenario = useMemo(() => calculateLoan([]), []);
+  
+  const simulatedScenario = useMemo(() => {
+    const amt = Number(extraPaymentAmount);
+    if (!amt || amt <= 0) return baseScenario;
+    return calculateLoan([{ date: extraPaymentDate, amount: amt }]);
+  }, [extraPaymentDate, extraPaymentAmount, strategy, baseScenario]);
+
+  // Объединяем данные для сложного графика
+  const chartData = useMemo(() => {
+      // Берем за основу самый длинный график (обычно базовый)
+      return baseScenario.schedule.map((baseItem, index) => {
+          const simItem = simulatedScenario.schedule[index] || { balance: 0 };
+          return {
+              num: baseItem.num,
+              date: baseItem.date,
+              baseBalance: baseItem.balance,
+              simBalance: simItem.balance,
+              isCurrent: baseItem.date.getMonth() === currentDateContext.getMonth() && baseItem.date.getFullYear() === currentDateContext.getFullYear()
+          };
+      });
+  }, [baseScenario, simulatedScenario, currentDateContext]);
+
+  const currentMonthIndex = baseScenario.schedule.findIndex(item => 
+    item.date.getMonth() === currentDateContext.getMonth() && 
+    item.date.getFullYear() === currentDateContext.getFullYear()
+  );
+  
+  const currentPaymentData = currentMonthIndex !== -1 
+    ? baseScenario.schedule[currentMonthIndex] 
+    : baseScenario.schedule[baseScenario.schedule.length - 1];
+
+  const savings = baseScenario.totalInterest - simulatedScenario.totalInterest;
+  const monthsCut = baseScenario.schedule.length - simulatedScenario.schedule.length;
+  const hasExtraInput = Number(extraPaymentAmount) > 0;
+
+  const handleAmountChange = (e) => {
+    const val = e.target.value;
+    setExtraPaymentAmount(val === '' ? '' : val);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans pb-24 md:pb-10">
+      
+      {/* Шапка */}
+      <div className="bg-emerald-700 text-white p-4 shadow-xl sticky top-0 z-30">
+        <div className="max-w-4xl mx-auto flex justify-between items-center">
+          <div>
+            <h1 className="text-lg md:text-xl font-bold flex items-center gap-2">
+              <CreditCard className="w-5 h-5 md:w-6 md:h-6" />
+              Мой Автокредит
+            </h1>
+            <p className="text-emerald-100 text-xs mt-0.5 opacity-80">Freedom Bank • ZAN23-800000-432557</p>
+          </div>
+          <div className="text-right">
+             <div className="text-[10px] text-emerald-200 uppercase tracking-widest font-semibold">Остаток долга</div>
+             <div className="text-lg md:text-xl font-bold tabular-nums">
+               {currentMonthIndex > 0 
+                 ? formatKZT(baseScenario.schedule[currentMonthIndex - 1]?.balance) 
+                 : formatKZT(LOAN_DATA.amount)}
+             </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="max-w-4xl mx-auto p-4 space-y-5">
+
+        {/* Навигация */}
+        <div className="flex bg-white rounded-xl shadow-sm p-1 border border-slate-200">
+            {[
+              { id: 'dashboard', icon: PieChart, label: 'Обзор' },
+              { id: 'calculator', icon: Wallet, label: 'Досрочное' },
+              { id: 'schedule', icon: Clock, label: 'График' }
+            ].map(tab => (
+              <button 
+                  key={tab.id}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-medium transition-all duration-200 flex items-center justify-center gap-2 
+                    ${activeTab === tab.id 
+                      ? 'bg-emerald-100 text-emerald-800 shadow-sm' 
+                      : 'text-slate-500 hover:bg-slate-50 hover:text-slate-700'}`}
+              >
+                  <tab.icon className="w-4 h-4" /> 
+                  <span className="hidden sm:inline">{tab.label}</span>
+              </button>
+            ))}
+        </div>
+
+        {/* === TAB: DASHBOARD === */}
+        {activeTab === 'dashboard' && (
+            <div className="space-y-5 animate-in fade-in slide-in-from-bottom-2 duration-300">
+                
+                {/* Карточка текущего платежа */}
+                <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden relative group hover:shadow-md transition-shadow">
+                    <div className="absolute top-0 left-0 w-1.5 h-full bg-orange-500"></div>
+                    <div className="p-5 md:p-6">
+                        <div className="flex justify-between items-start mb-4">
+                            <div>
+                                <h2 className="text-slate-500 text-xs uppercase tracking-wider font-bold flex items-center gap-1.5">
+                                    <CalendarDays className="w-4 h-4 text-orange-500" />
+                                    Ближайший платеж
+                                </h2>
+                                <p className="text-2xl md:text-3xl font-bold text-slate-900 mt-2 capitalize">
+                                    {formatDate(currentPaymentData.date)}
+                                </p>
+                            </div>
+                            <div className="bg-orange-50 text-orange-700 px-3 py-1.5 rounded-lg text-xs font-bold border border-orange-100">
+                                № {currentPaymentData.num} / {LOAN_DATA.termMonths}
+                            </div>
+                        </div>
+                        
+                        <div className="flex items-baseline gap-2 mb-6 border-b border-slate-100 pb-6">
+                            <span className="text-4xl md:text-5xl font-extrabold text-emerald-700 tracking-tight">
+                                {formatKZT(currentPaymentData.regularPayment)}
+                            </span>
+                        </div>
+
+                        <div className="grid md:grid-cols-2 gap-4">
+                            <div className="bg-slate-50 rounded-xl p-4 border border-slate-100">
+                                <div className="text-xs text-slate-500 mb-1">Основной долг</div>
+                                <div className="text-lg font-bold text-slate-800">{formatKZT(currentPaymentData.principal)}</div>
+                                <div className="w-full bg-slate-200 rounded-full h-1.5 mt-2">
+                                    <div className="bg-emerald-500 h-1.5 rounded-full" style={{ width: `${(currentPaymentData.principal / currentPaymentData.regularPayment) * 100}%` }}></div>
+                                </div>
+                            </div>
+                            <div className="bg-slate-50 rounded-xl p-4 border border-slate-100">
+                                <div className="text-xs text-slate-500 mb-1">Проценты (Банку)</div>
+                                <div className="text-lg font-bold text-red-500">{formatKZT(currentPaymentData.interest)}</div>
+                                <div className="w-full bg-slate-200 rounded-full h-1.5 mt-2">
+                                    <div className="bg-red-400 h-1.5 rounded-full" style={{ width: `${(currentPaymentData.interest / currentPaymentData.regularPayment) * 100}%` }}></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                {/* НОВЫЙ СРАВНИТЕЛЬНЫЙ ГРАФИК */}
+                <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
+                    <div className="mb-6">
+                         <h3 className="font-bold text-slate-800 text-lg flex items-center gap-2">
+                            <TrendingDown className="w-5 h-5 text-emerald-600" />
+                            Сравнение сценариев
+                         </h3>
+                         <p className="text-xs text-slate-500 mt-1">
+                             <span className="inline-block w-2 h-2 bg-emerald-500 rounded-full mr-1"></span> Ваш прогноз vs 
+                             <span className="inline-block w-2 h-2 bg-slate-400 rounded-full mx-1"></span> Обычный график
+                         </p>
+                    </div>
+
+                    <div className="h-72 w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                            <ComposedChart data={chartData} margin={{ top: 10, right: 10, left: -10, bottom: 0 }}>
+                                <defs>
+                                    <linearGradient id="colorSim" x1="0" y1="0" x2="0" y2="1">
+                                        <stop offset="5%" stopColor="#059669" stopOpacity={0.2}/>
+                                        <stop offset="95%" stopColor="#059669" stopOpacity={0}/>
+                                    </linearGradient>
+                                </defs>
+                                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                                <XAxis 
+                                    dataKey="date" 
+                                    tickFormatter={(date) => date.getFullYear()} 
+                                    tick={{fontSize: 11, fill: '#94a3b8'}}
+                                    axisLine={false}
+                                    tickLine={false}
+                                    minTickGap={30}
+                                />
+                                <YAxis 
+                                    tickFormatter={formatKZTCompact} 
+                                    tick={{fontSize: 11, fill: '#94a3b8'}}
+                                    axisLine={false}
+                                    tickLine={false}
+                                />
+                                <Tooltip content={<CustomTooltip />} />
+                                
+                                {/* Вертикальная линия "Сегодня" */}
+                                <ReferenceLine x={currentPaymentData.date.getTime()} stroke="#f97316" strokeDasharray="3 3" label={{ position: 'top', value: 'Сегодня', fill: '#f97316', fontSize: 10 }} />
+
+                                {/* Базовый сценарий (Серая пунктирная линия) */}
+                                <Line 
+                                    type="monotone" 
+                                    dataKey="baseBalance" 
+                                    stroke="#cbd5e1" 
+                                    strokeWidth={2} 
+                                    strokeDasharray="5 5" 
+                                    dot={false}
+                                    activeDot={false}
+                                />
+
+                                {/* Новый сценарий (Зеленая область) */}
+                                <Area 
+                                    type="monotone" 
+                                    dataKey="simBalance" 
+                                    stroke="#059669" 
+                                    strokeWidth={3}
+                                    fill="url(#colorSim)" 
+                                />
+                            </ComposedChart>
+                        </ResponsiveContainer>
+                    </div>
+                    {hasExtraInput ? (
+                        <div className="mt-4 bg-emerald-50 rounded-lg p-3 text-xs text-emerald-800 flex gap-2 items-start border border-emerald-100">
+                             <Info className="w-4 h-4 shrink-0 mt-0.5" />
+                             <p>График наглядно показывает «яму», которую вы перепрыгнете благодаря досрочному платежу. Чем больше расстояние между серой и зеленой линией, тем больше денег вы сохранили себе.</p>
+                        </div>
+                    ) : (
+                        <div className="mt-4 bg-slate-50 rounded-lg p-3 text-xs text-slate-500 flex gap-2 items-center border border-slate-100 justify-center">
+                             <Wallet className="w-4 h-4" />
+                             <p>Введите сумму в разделе «Досрочное», чтобы увидеть разницу графиков.</p>
+                        </div>
+                    )}
+                </div>
+            </div>
+        )}
+
+        {/* === TAB: CALCULATOR === */}
+        {activeTab === 'calculator' && (
+            <div className="space-y-5 animate-in fade-in slide-in-from-bottom-2 duration-300">
+                
+                {/* Ввод данных */}
+                <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-6">
+                    <div className="flex items-center justify-between">
+                         <h3 className="font-bold text-slate-800 text-lg">Параметры погашения</h3>
+                         <button 
+                            onClick={() => {setExtraPaymentAmount(''); setExtraPaymentDate('2026-02-21');}}
+                            className="text-xs text-emerald-600 font-medium hover:text-emerald-700 flex items-center gap-1"
+                         >
+                            <RotateCcw className="w-3 h-3" /> Сбросить
+                         </button>
+                    </div>
+
+                    <div className="space-y-5">
+                        {/* Сумма */}
+                        <div>
+                            <label className="block text-sm font-medium text-slate-700 mb-2">Сумма внесения</label>
+                            <div className="relative group">
+                                <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none text-slate-400 font-bold">₸</div>
+                                <input 
+                                    type="number" 
+                                    value={extraPaymentAmount}
+                                    onChange={handleAmountChange}
+                                    placeholder="0"
+                                    className="block w-full pl-8 pr-4 py-4 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 text-xl font-bold text-slate-900 placeholder:text-slate-300 transition-all"
+                                />
+                            </div>
+                            
+                            {/* Быстрые кнопки */}
+                            <div className="flex gap-2 mt-3 overflow-x-auto pb-2 no-scrollbar">
+                                <button 
+                                    onClick={() => setExtraPaymentAmount(420000)}
+                                    className="px-4 py-2 bg-emerald-50 text-emerald-700 border border-emerald-100 hover:bg-emerald-100 rounded-lg text-sm font-semibold transition-colors whitespace-nowrap"
+                                >
+                                    420 000 ₸
+                                </button>
+                                {[100000, 200000, 500000, 1000000].map(amt => (
+                                    <button 
+                                        key={amt}
+                                        onClick={() => setExtraPaymentAmount(amt)}
+                                        className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg text-sm font-medium transition-colors whitespace-nowrap"
+                                    >
+                                        {formatKZT(amt)}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Дата и Стратегия */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                            <div>
+                                <label className="block text-sm font-medium text-slate-700 mb-2">Дата внесения</label>
+                                <input 
+                                    type="date" 
+                                    value={extraPaymentDate}
+                                    onChange={(e) => setExtraPaymentDate(e.target.value)}
+                                    className="block w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 text-slate-900 font-medium"
+                                />
+                            </div>
+
+                            <div>
+                                <label className="block text-sm font-medium text-slate-700 mb-2">Цель</label>
+                                <div className="flex bg-slate-100 p-1 rounded-xl">
+                                    <button 
+                                        onClick={() => setStrategy('term')}
+                                        className={`flex-1 py-2 px-3 rounded-lg text-sm font-semibold transition-all shadow-sm ${strategy === 'term' ? 'bg-white text-emerald-700 shadow' : 'text-slate-500 hover:text-slate-700 shadow-none'}`}
+                                    >
+                                        Уменьшить срок
+                                    </button>
+                                    <button 
+                                        onClick={() => setStrategy('payment')}
+                                        className={`flex-1 py-2 px-3 rounded-lg text-sm font-semibold transition-all shadow-sm ${strategy === 'payment' ? 'bg-white text-emerald-700 shadow' : 'text-slate-500 hover:text-slate-700 shadow-none'}`}
+                                    >
+                                        Уменьшить платеж
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                {/* Блок Результата */}
+                <div className={`rounded-2xl shadow-lg p-6 relative overflow-hidden transition-all duration-500 ${hasExtraInput ? 'bg-emerald-900 text-white' : 'bg-slate-200 text-slate-500'}`}>
+                    
+                    {!hasExtraInput ? (
+                        <div className="text-center py-6 flex flex-col items-center">
+                            <AlertCircle className="w-10 h-10 mb-3 opacity-50" />
+                            <h3 className="font-semibold text-lg text-slate-600">Ожидание данных</h3>
+                            <p className="text-sm max-w-xs mx-auto mt-1">Введите сумму выше, чтобы увидеть, сколько вы сэкономите на процентах.</p>
+                        </div>
+                    ) : (
+                        <>
+                            <div className="absolute -top-10 -right-10 w-40 h-40 bg-emerald-600 rounded-full opacity-30 blur-3xl animate-pulse"></div>
+                            
+                            <h3 className="text-emerald-300 uppercase text-xs font-bold tracking-wider mb-6 flex items-center gap-2">
+                                <CheckCircle2 className="w-4 h-4" />
+                                Расчет экономии готов
+                            </h3>
+                            
+                            <div className="grid grid-cols-2 gap-8 relative z-10">
+                                <div>
+                                    <div className="text-emerald-200 text-sm mb-1 font-medium">Ваша чистая выгода</div>
+                                    <div className="text-2xl md:text-3xl font-bold text-white tracking-tight">{formatKZT(savings)}</div>
+                                    <div className="text-xs text-emerald-300 mt-2 opacity-80">деньги, которые не получит банк</div>
+                                </div>
+                                <div className="border-l border-emerald-800 pl-6">
+                                    {strategy === 'term' ? (
+                                        <>
+                                            <div className="text-emerald-200 text-sm mb-1 font-medium">Срок сократится на</div>
+                                            <div className="text-2xl md:text-3xl font-bold text-white tracking-tight">{monthsCut} <span className="text-lg font-normal">мес.</span></div>
+                                            <div className="text-xs text-emerald-300 mt-2 opacity-80">~ {Number(monthsCut/12).toFixed(1)} лет жизни</div>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <div className="text-emerald-200 text-sm mb-1 font-medium">Новый платеж</div>
+                                            <div className="text-2xl md:text-3xl font-bold text-white tracking-tight">
+                                                {formatKZT(simulatedScenario.schedule.find(i => i.date > parseDateString(extraPaymentDate))?.regularPayment || 0)}
+                                            </div>
+                                            <div className="text-xs text-emerald-300 mt-2 opacity-80">вместо {formatKZT(currentPaymentData.regularPayment)}</div>
+                                        </>
+                                    )}
+                                </div>
+                            </div>
+
+                            <div className="mt-8 pt-6 border-t border-emerald-800/50 text-sm flex justify-between items-center text-emerald-200">
+                                <span>Всего переплаты останется:</span>
+                                <span className="font-mono font-bold text-white">{formatKZT(simulatedScenario.totalInterest)}</span>
+                            </div>
+                        </>
+                    )}
+                </div>
+            </div>
+        )}
+
+        {/* === TAB: SCHEDULE === */}
+        {activeTab === 'schedule' && (
+            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden animate-in fade-in slide-in-from-bottom-2 duration-300">
+                <div className="p-4 bg-slate-50 border-b border-slate-200 flex justify-between items-center">
+                    <h3 className="font-bold text-slate-700">График платежей</h3>
+                    <div className="text-xs text-slate-500">Показывает {simulatedScenario.schedule.length} мес.</div>
+                </div>
+                <div className="overflow-x-auto max-h-[600px]">
+                    <table className="w-full text-sm text-left relative">
+                        <thead className="bg-slate-50 text-slate-500 text-xs uppercase tracking-wider sticky top-0 z-10 shadow-sm">
+                            <tr>
+                                <th className="px-4 py-3 font-semibold">Дата</th>
+                                <th className="px-4 py-3 font-semibold">Сумма</th>
+                                <th className="px-4 py-3 font-semibold text-right hidden sm:table-cell">Процент</th>
+                                <th className="px-4 py-3 font-semibold text-right hidden sm:table-cell">Тело</th>
+                                <th className="px-4 py-3 font-semibold text-right">Остаток</th>
+                            </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                            {simulatedScenario.schedule.map((row) => {
+                                const isCurrent = row.num === currentPaymentData.num;
+                                const isExtra = row.extra > 0;
+                                return (
+                                    <tr 
+                                        key={row.num} 
+                                        className={`
+                                            transition-colors duration-150
+                                            ${row.isPaid ? 'bg-slate-50/50 text-slate-400' : 'bg-white text-slate-700'} 
+                                            ${isCurrent ? 'bg-emerald-50 !text-slate-900 ring-1 ring-inset ring-emerald-200 z-10 relative' : ''}
+                                            ${isExtra ? 'bg-blue-50' : ''}
+                                            hover:bg-slate-50
+                                        `}
+                                    >
+                                        <td className="px-4 py-3 whitespace-nowrap">
+                                            <div className={`font-medium ${isCurrent ? 'text-emerald-700 font-bold' : ''}`}>
+                                                {formatDate(row.date)}
+                                            </div>
+                                            {isCurrent && <div className="text-[10px] uppercase text-emerald-600 font-extrabold mt-0.5">Текущий</div>}
+                                        </td>
+                                        <td className="px-4 py-3">
+                                            <div className="font-semibold">{formatKZT(row.payment)}</div>
+                                            {isExtra && (
+                                                <div className="text-xs text-blue-600 font-bold mt-0.5">+ {formatKZT(row.extra)}</div>
+                                            )}
+                                        </td>
+                                        <td className="px-4 py-3 text-right hidden sm:table-cell text-red-400/80">{formatKZT(row.interest)}</td>
+                                        <td className="px-4 py-3 text-right hidden sm:table-cell text-emerald-600/80">{formatKZT(row.principal)}</td>
+                                        <td className="px-4 py-3 text-right font-mono text-slate-500">{formatKZT(row.balance)}</td>
+                                    </tr>
+                                );
+                            })}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        )}
+      </div>
+    </div>
+  );
+}
